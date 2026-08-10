@@ -1,18 +1,24 @@
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
+import { GenericContainer, type StartedTestContainer } from "testcontainers";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 
 let container: StartedPostgreSqlContainer;
+let redisContainer: StartedTestContainer;
 
 export async function setup() {
   console.log("Starting Postgres container...");
   container = await new PostgreSqlContainer("postgres:18.3").start();
 
+  console.log("Starting Redis container...");
+  redisContainer = await new GenericContainer("redis:8.2").withExposedPorts(6379).start();
+
   const connectionUri = container.getConnectionUri();
 
   // Set env BEFORE any app module gets imported by tests
   process.env.DATABASE_URL = connectionUri;
+  process.env.REDIS_URL = `redis://${redisContainer.getHost()}:${redisContainer.getMappedPort(6379)}`;
 
   // Also set anything else config/env.ts requires, so its validation passes
   process.env.PAYSTACK_SECRET_KEY = "test_secret";
@@ -34,6 +40,9 @@ export async function setup() {
 }
 
 export async function teardown() {
-  console.log("Stopping Postgres container...");
-  await container.stop();
+  console.log("Stopping containers...");
+  // Optional chaining: if setup() threw partway, these may be undefined and we
+  // don't want the teardown error to mask the real one.
+  await redisContainer?.stop();
+  await container?.stop();
 }

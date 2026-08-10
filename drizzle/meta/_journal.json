@@ -5,29 +5,8 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1774874610377,
-      "tag": "0000_chubby_apocalypse",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1775083065670,
-      "tag": "0001_mature_toxin",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "7",
-      "when": 1776258871779,
-      "tag": "0002_swift_miracleman",
-      "breakpoints": true
-    },
-    {
-      "idx": 3,
-      "version": "7",
-      "when": 1777545821668,
-      "tag": "0003_cooing_post",
+      "when": 1786196505145,
+      "tag": "0000_cheerful_zemo",
       "breakpoints": true
     }
   ]

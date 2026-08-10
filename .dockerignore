@@ -1,4 +1,14 @@
 node_modules
 dist
-.env
 .git
+.env
+.env.*
+!.env.example
+coverage
+tests
+*.log
+.vscode
+.idea
+.github
+docs
+README.md

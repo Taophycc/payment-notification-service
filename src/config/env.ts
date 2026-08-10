@@ -3,11 +3,12 @@ import { z } from "zod";
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   DATABASE_URL: z.string().min(1),
+  REDIS_URL: z.url(),
   JWT_ACCESS_SECRET: z.string().min(1),
   JWT_REFRESH_SECRET: z.string().min(1),
   PAYSTACK_SECRET_KEY: z.string().min(1),
   RESEND_API_KEY: z.string().min(1),
-  TEST_EMAIL: z.string().email().optional(),
+  TEST_EMAIL: z.email().optional(),
   ALLOWED_ORIGIN: z.string().optional(),
 });
 

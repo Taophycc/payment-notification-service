@@ -1,17 +1,11 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from "vitest";
-import { sql } from "drizzle-orm";
+import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
 import crypto from "node:crypto";
 import type { FastifyInstance } from "fastify";
 
-// Mock the notification service so the test doesn't hit Resend's API.
-// Must be declared BEFORE the imports it affects.
-vi.mock("../src/services/notification.service.js", () => ({
-  sendPaymentNotification: vi.fn().mockResolvedValue(undefined),
-}));
-
 import { buildApp } from "../src/app.js";
-import { db } from "../src/db/index.js";
-import { transactions } from "../src/db/schema.js";
+import { getWebhookQueue } from "../src/queue/webhook.queue.js";
+
+const webhookQueue = getWebhookQueue();
 
 let app: FastifyInstance;
 
@@ -22,13 +16,14 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await app.close();
+  await webhookQueue.close();   // release the Redis connection
 });
 
 beforeEach(async () => {
-  await db.execute(sql`TRUNCATE transactions, notifications RESTART IDENTITY CASCADE`);
+  // Clear the queue before every test so we're asserting fresh state.
+  await webhookQueue.obliterate({ force: true });
 });
 
-// Helpers
 const buildPayload = () => ({
   event: "charge.success",
   data: {
@@ -45,11 +40,13 @@ const buildPayload = () => ({
 
 const sign = (body: string) =>
   crypto.createHmac("sha512", process.env.PAYSTACK_SECRET_KEY!).update(body).digest("hex");
+
 const WEBHOOK_URL = "/api/webhook";
 
-describe("POST /api/webhook", () => {
-  it("returns 200 and inserts a transaction for a valid signature", async () => {
+describe("POST /api/webhook — controller behavior", () => {
+  it("enqueues a job and returns 200 for a valid signed webhook", async () => {
     const body = JSON.stringify(buildPayload());
+
     const response = await app.inject({
       method: "POST",
       url: WEBHOOK_URL,
@@ -62,15 +59,13 @@ describe("POST /api/webhook", () => {
 
     expect(response.statusCode).toBe(200);
 
-    const rows = await db.select().from(transactions);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].paystackReference).toBe("test-ref-12345");
-    expect(rows[0].amount).toBe(50000);
-    expect(rows[0].customerEmail).toBe("customer@example.com");
-    expect(rows[0].status).toBe("success");
+    const jobs = await webhookQueue.getJobs(["waiting", "delayed"]);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0].data.event).toBe("charge.success");
+    expect(jobs[0].data.data.reference).toBe("test-ref-12345");
   });
 
-  it("rejects requests with an invalid signature", async () => {
+  it("returns 401 and enqueues nothing for an invalid signature", async () => {
     const body = JSON.stringify(buildPayload());
 
     const response = await app.inject({
@@ -85,34 +80,27 @@ describe("POST /api/webhook", () => {
 
     expect(response.statusCode).toBe(401);
 
-    const rows = await db.select().from(transactions);
-    expect(rows).toHaveLength(0);
+    const jobs = await webhookQueue.getJobs(["waiting", "delayed"]);
+    expect(jobs).toHaveLength(0);
   });
 
-  it("is idempotent — the same reference twice produces only one row", async () => {
-    const body = JSON.stringify(buildPayload());
-    const headers = {
-      "x-paystack-signature": sign(body),
-      "content-type": "application/json",
-    };
+  it("returns 200 but does not enqueue for non-charge events", async () => {
+    const payload = { ...buildPayload(), event: "subscription.create" };
+    const body = JSON.stringify(payload);
 
-    const first = await app.inject({
+    const response = await app.inject({
       method: "POST",
       url: WEBHOOK_URL,
-      headers,
+      headers: {
+        "x-paystack-signature": sign(body),
+        "content-type": "application/json",
+      },
       payload: body,
     });
-    expect(first.statusCode).toBe(200);
 
-    const second = await app.inject({
-      method: "POST",
-      url: WEBHOOK_URL,
-      headers,
-      payload: body,
-    });
-    expect(second.statusCode).toBe(200);
+    expect(response.statusCode).toBe(200);
 
-    const rows = await db.select().from(transactions);
-    expect(rows).toHaveLength(1);
+    const jobs = await webhookQueue.getJobs(["waiting", "delayed"]);
+    expect(jobs).toHaveLength(0);
   });
 });

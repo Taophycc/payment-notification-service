@@ -1,10 +1,10 @@
 import { FastifyRequest, FastifyReply } from "fastify";
 import verifySignature from "../services/webhook.service";
-import { createTransaction } from "../services/transaction.service";
-import { sendPaymentNotification } from "../services/notification.service";
+import { enqueueWebhook } from "../queue/webhook.queue";
 import { paystackWebhookSchema } from "../validators/webhook.validator";
 
 const chargeEvents = ["charge.success", "charge.failed", "charge.pending"];
+
 
 export const handleWebhook = async (req: FastifyRequest, reply: FastifyReply) => {
   if (!verifySignature(req.rawBody, req.headers["x-paystack-signature"] as string | undefined)) {
@@ -26,31 +26,16 @@ export const handleWebhook = async (req: FastifyRequest, reply: FastifyReply) =>
     return reply.status(200).send({ received: true });
   }
 
+  const job = await enqueueWebhook(body);
+
   req.log.info({
+    jobId: job.id,
     event: body.event,
     reference: body.data.reference,
     amount: body.data.amount,
     currency: body.data.currency,
-    msg: "Processing charge event",
+    msg: "Webhook enqueued for processing",
   });
-
-  const transaction = await createTransaction(body);
-
-  if (transaction) {
-    req.log.info({
-      transactionId: transaction.id,
-      reference: body.data.reference,
-      msg: "Transaction saved successfully",
-    });
-  }
-
-  if (transaction && body.event === "charge.success") {
-    req.log.info({
-      transactionId: transaction.id,
-      msg: "Sending payment notification",
-    });
-    await sendPaymentNotification(body, transaction.id);
-  }
 
   return reply.status(200).send({ received: true });
 };

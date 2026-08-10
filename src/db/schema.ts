@@ -26,7 +26,7 @@ export const transactions = pgTable("transactions", {
   paystackReference: varchar("paystack_reference", { length: 255 }).notNull().unique(),
   rawPayload: jsonb("raw_payload").notNull(),
   customerEmail: varchar("customer_email", { length: 255 }),
-  eventType: varchar(),
+  eventType: varchar("event_type"),
   amount: integer("amount").notNull(),
   currency: varchar("currency", { length: 3 }).notNull().default("NGN"),
   status: paymentStatusEnum("status").notNull().default("pending"),
