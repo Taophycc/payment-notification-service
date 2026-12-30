@@ -1,9 +1,11 @@
 import "dotenv/config";
 import { Worker, type Job } from "bullmq";
 import IORedis from "ioredis";
+import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { env } from "../config/env";
-import { WEBHOOK_QUEUE_NAME } from "../queue/webhook.queue";
+import { registry, jobsProcessed, jobDuration, queueDepth } from "../metrics/index";
+import { WEBHOOK_QUEUE_NAME, getWebhookQueue } from "../queue/webhook.queue";
 import { createTransaction } from "../services/transaction.service";
 import { sendPaymentNotification } from "../services/notification.service";
 import type { PaystackWebhookInput } from "../validators/webhook.validator";
@@ -20,18 +22,68 @@ export const processWebhookJob = async (job: Job<PaystackWebhookInput>): Promise
     return;
   }
 
-  const transaction = await createTransaction(payload);
+  const stopTimer = jobDuration.startTimer({ event: payload.event });
 
-  if (!transaction) {
-    console.log(`[worker] Duplicate reference ${payload.data.reference} — nothing to do`);
-    return;
+  try {
+    const transaction = await createTransaction(payload);
+    if (!transaction) {
+      console.log(`[worker] Duplicate reference ${payload.data.reference} — nothing to do`);
+      jobsProcessed.inc({ event: payload.event, outcome: "duplicate" });
+      return;
+    }
+
+    if (payload.event === "charge.success") {
+      await sendPaymentNotification(payload, transaction.id);
+    }
+    jobsProcessed.inc({ event: payload.event, outcome: "completed" });
+    console.log(`[worker] Completed job ${job.id}`);
+  } catch (err) {
+    jobsProcessed.inc({ event: payload.event, outcome: "failed" });
+    console.error(`[worker] Error processing job ${job.id}:`, getErrorMessage(err));
+    throw err; // Re-throw to let BullMQ handle retries and failure logging
+  } finally {
+    stopTimer();
   }
+};
 
-  if (payload.event === "charge.success") {
-    await sendPaymentNotification(payload, transaction.id);
-  }
+// Refreshed on each scrape rather than via the gauge's `collect` hook, so the
+// metrics module stays free of a dependency on the queue.
+const refreshQueueDepth = async (): Promise<void> => {
+  const counts = await getWebhookQueue().getJobCounts("waiting", "active", "delayed", "failed");
+  queueDepth.set({ state: "waiting" }, counts.waiting);
+  queueDepth.set({ state: "active" }, counts.active);
+  queueDepth.set({ state: "delayed" }, counts.delayed);
+  queueDepth.set({ state: "failed" }, counts.failed);
+};
 
-  console.log(`[worker] Completed job ${job.id}`);
+export const startMetricsServer = () => {
+  const port = Number(process.env.WORKER_METRICS_PORT ?? 9100);
+
+  const server = http.createServer((req, res) => {
+    if (req.url !== "/metrics") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+
+    refreshQueueDepth()
+      .then(() => registry.metrics())
+      .then((body) => {
+        res.writeHead(200, { "Content-Type": registry.contentType });
+        res.end(body);
+      })
+      .catch((err: unknown) => {
+        console.error("[worker] Failed to render metrics:", getErrorMessage(err));
+        res.writeHead(500);
+        res.end();
+      });
+  });
+
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`[worker] Metrics on :${port}/metrics`);
+  });
+
+  return server;
 };
 
 export const startWorker = () => {
@@ -58,10 +110,12 @@ export const startWorker = () => {
 };
 
 // Only boot the worker when this file is the process entrypoint, so that
-// importing processWebhookJob (in tests) doesn't open a Redis connection.
+// importing processWebhookJob (in tests) doesn't open a Redis connection or
+// bind the metrics port.
 const isEntrypoint =
   process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isEntrypoint) {
   startWorker();
+  startMetricsServer();
 }
