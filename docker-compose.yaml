@@ -47,6 +47,8 @@ services:
   worker:
     image: paystack-webhook:latest
     command: node dist/workers/webhook.worker.js
+    ports:
+      - "9100:9100"
     env_file:
       - .env
     environment:
@@ -62,6 +64,8 @@ services:
   
   prometheus:
     image: prom/prometheus:v3.1.0
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "9090:9090"
     volumes:
