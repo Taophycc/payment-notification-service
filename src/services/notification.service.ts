@@ -39,6 +39,14 @@ export const sendPaymentNotification = async (
     date: new Date().toLocaleDateString("en-NG", { timeZone: "Africa/Lagos" }),
   });
 
+  if (env.NODE_ENV === "loadtest") {
+    await db
+      .update(notifications)
+      .set({ status: "sent", sentAt: new Date() })
+      .where(eq(notifications.id, notification.id));
+    return;
+  }
+
   try {
     await resend.emails.send({
       from: "onboarding@resend.dev",

@@ -17,7 +17,7 @@ import ejs from "ejs";
 import path from "path";
 
 export const buildApp = async () => {
-  const app = Fastify({ logger: true });
+  const app = Fastify({ logger: process.env.NODE_ENV === "loadtest" ? false : true });
 
   await app.register(fastifyCors, {
     origin: env.ALLOWED_ORIGIN || "http://localhost:3000",

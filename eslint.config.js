@@ -5,7 +5,7 @@ import globals from "globals";
 
 export default tseslint.config(
   {
-    ignores: ["dist/**", "drizzle/**", "node_modules/**", "coverage/**", "drizzle.config.ts"],
+    ignores: ["dist/**", "drizzle/**", "node_modules/**", "coverage/**", "drizzle.config.ts", "k6/**"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,

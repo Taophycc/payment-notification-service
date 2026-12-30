@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 const envSchema = z.object({
-  NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
+  NODE_ENV: z.enum(["development", "production", "test", "loadtest"]).default("development"),
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.url(),
   JWT_ACCESS_SECRET: z.string().min(1),
