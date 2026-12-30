@@ -8,6 +8,8 @@ A production-grade backend service that receives and processes Paystack payment 
 - **Framework:** Fastify
 - **Database:** PostgreSQL 18
 - **ORM:** Drizzle ORM
+- **Queue:** BullMQ on Redis
+- **Metrics:** Prometheus + Grafana
 - **Auth:** JWT with refresh token rotation
 - **Email:** Resend
 - **Validation:** Zod
@@ -16,6 +18,8 @@ A production-grade backend service that receives and processes Paystack payment 
 ## Features
 
 - Paystack webhook ingestion with HMAC-SHA512 signature verification
+- Asynchronous processing — the API verifies and enqueues webhooks, and a separate worker processes them
+- Automatic retries — failed jobs, including failed emails, get up to 5 attempts with exponential backoff
 - Payment initialization and verification via Paystack API
 - Idempotent transaction storage — duplicate webhooks are safely ignored
 - Email notifications on successful payments via Resend
@@ -27,7 +31,8 @@ A production-grade backend service that receives and processes Paystack payment 
 - SSR dashboard UI built with EJS
 - Input validation with Zod on all routes
 - Structured logging with Pino on all controllers
-- CORS and rate limiting on auth routes
+- CORS and rate limiting, with the signature-verified webhook route exempt
+- Prometheus metrics for the API, worker, and queue
 - Health check endpoint for deployment monitoring
 - Fully Dockerized with health checks and persistent volumes
 
@@ -38,6 +43,9 @@ src/
   routes/         — URL registration
   controllers/    — HTTP request/response handling
   services/       — Business logic
+  queue/          — BullMQ queue and retry policy
+  workers/        — Webhook worker process
+  metrics/        — Prometheus metric definitions
   middleware/     — JWT authentication
   validators/     — Zod input validation schemas
   templates/      — Email HTML templates
@@ -47,6 +55,10 @@ src/
 views/
   login.ejs       — Admin login page
   dashboard.ejs   — Transactions dashboard
+prometheus/       — Prometheus scrape config
+grafana/          — Grafana datasource provisioning
+k6/               — Load test
+scripts/          — Queue drain timer
 ```
 
 ## Architecture
@@ -63,14 +75,24 @@ POST /api/webhook
       ├── Filter charge events (charge.success / charge.failed / charge.pending)
       │         │ other events → 200 (ignored)
       │
-      ├── Insert transaction record (idempotent — duplicate references ignored)
-      │
-      └── On charge.success:
-              │
-              ├── Insert notification record (status: pending)
-              ├── Send email via Resend
-              └── Update notification status → sent | failed
+      └── Enqueue job in Redis → 200
+                │
+                ▼
+          Worker (BullMQ)
+                │
+                ├── Insert transaction record (idempotent — duplicate references ignored)
+                │
+                └── On charge.success:
+                        │
+                        ├── Insert notification record (status: pending), or reuse it on a retry
+                        ├── Send email via Resend
+                        │         │ failure → status: failed, job retried
+                        └── Update notification status → sent
 ```
+
+### Retries
+
+Each job gets up to 5 attempts, with exponential backoff starting at 1 second. A retry reuses the saved transaction and notification, and skips the email if it is already marked as sent. Emails also carry a Resend idempotency key, so a retry after an uncertain send does not deliver a second copy. Jobs that fail every attempt stay in Redis for 24 hours for inspection.
 
 The dashboard is a separate authenticated surface that reads the same transaction and notification records written by the webhook flow.
 
@@ -97,6 +119,7 @@ POSTGRES_USER=
 POSTGRES_PASSWORD=
 POSTGRES_DB=
 DATABASE_URL=
+REDIS_URL=
 PAYSTACK_SECRET_KEY=
 JWT_ACCESS_SECRET=
 JWT_REFRESH_SECRET=
@@ -106,6 +129,8 @@ TEST_EMAIL=
 ALLOWED_ORIGIN=
 ```
 
+The worker serves metrics on port 9100. Set `WORKER_METRICS_PORT` to change it, and update `prometheus/prometheus.yml` and the worker port in `docker-compose.yaml` to match.
+
 Generate JWT secrets with:
 
 ```bash
@@ -114,10 +139,10 @@ node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"
 
 ### Running Locally
 
-**Start the database:**
+**Start Postgres, Redis, Prometheus, and Grafana:**
 
 ```bash
-pnpm docker:up
+docker compose up -d postgres redis prometheus grafana
 ```
 
 **Run migrations:**
@@ -132,6 +157,12 @@ pnpm db:migrate
 pnpm dev
 ```
 
+**Start the worker in a second terminal:**
+
+```bash
+pnpm worker
+```
+
 Server runs on `http://localhost:3000`
 
 ### Running with Docker
@@ -139,6 +170,8 @@ Server runs on `http://localhost:3000`
 ```bash
 pnpm docker:up:build
 ```
+
+This runs the API, worker, Postgres, Redis, Prometheus, and Grafana. Stop any locally running API or worker first, since they use the same ports.
 
 ### Creating an Admin Account
 
@@ -196,13 +229,58 @@ Then visit `http://localhost:3000/login` to access the dashboard.
 | ------ | --------- | -------------------------------- |
 | GET    | `/health` | Server and database health check |
 
+### Metrics
+
+| Method | Endpoint   | Description                            |
+| ------ | ---------- | -------------------------------------- |
+| GET    | `/metrics` | Prometheus metrics (API, port 3000)    |
+| GET    | `/metrics` | Prometheus metrics (worker, port 9100) |
+
 ### Pagination
 
 ```
 GET /api/dashboard/transactions?page=1&limit=10
 ```
 
+## Monitoring
+
+| Service    | URL                     |
+| ---------- | ----------------------- |
+| Prometheus | `http://localhost:9090` |
+| Grafana    | `http://localhost:3001` |
+
+Grafana's local login is `admin` / `admin`, and the Prometheus datasource is already configured. No dashboards are included yet.
+
+| Metric                          | Description                                                    |
+| ------------------------------- | -------------------------------------------------------------- |
+| `http_request_duration_seconds` | HTTP latency by method, route, and status                      |
+| `webhooks_received_total`       | Webhooks by event and outcome                                  |
+| `webhook_jobs_processed_total`  | Job attempts by event and outcome (each failed attempt counts) |
+| `webhook_job_duration_seconds`  | Job processing time                                            |
+| `webhook_queue_depth`           | Jobs waiting, active, delayed, or failed                       |
+
+Neither `/metrics` endpoint requires authentication. Before deploying publicly, restrict access to both and change the Grafana password.
+
 ## Testing
+
+### Automated Tests
+
+```bash
+pnpm test
+```
+
+Docker must be running: the integration tests start temporary Postgres and Redis containers.
+
+### Load Testing
+
+Requires [k6](https://k6.io). Start the API and worker with `NODE_ENV=loadtest`, which skips real emails and API request logging. Use a disposable database, because the test writes 10,000 transactions.
+
+```bash
+NODE_ENV=loadtest pnpm dev
+NODE_ENV=loadtest pnpm worker
+k6 run -e PAYSTACK_SECRET_KEY=your_paystack_secret k6/webhook.js
+pnpm tsx scripts/drain.ts   # time how long the queue takes to empty
+```
 
 ### Testing the Webhook
 
@@ -315,8 +393,9 @@ pnpm docker:down:v      # stop containers and wipe volumes
 
 ## Roadmap
 
-- [ ] Message queue (BullMQ / RabbitMQ) for async notification dispatch and retry with exponential backoff
-- [ ] Unit, integration, and load tests
+- [x] Message queue (BullMQ) for async processing and retry with exponential backoff
+- [x] Unit, integration, and load tests
+- [ ] Grafana dashboards
 - [ ] Graceful shutdown with in-flight request draining
 - [ ] Dead letter queue for persistently failed notifications
 
