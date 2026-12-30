@@ -2,7 +2,7 @@ import { db } from "../db/index";
 import { transactions } from "../db/schema";
 import { PaystackWebhookInput } from "../validators/webhook.validator";
 import { deriveStatus } from "./transaction.helpers";
-import { desc } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 
 export const createTransaction = async (body: PaystackWebhookInput) => {
   const [transaction] = await db
@@ -18,6 +18,14 @@ export const createTransaction = async (body: PaystackWebhookInput) => {
     })
     .onConflictDoNothing()
     .returning();
+  return transaction;
+};
+
+export const getTransactionByReference = async (reference: string) => {
+  const [transaction] = await db
+    .select()
+    .from(transactions)
+    .where(eq(transactions.paystackReference, reference));
   return transaction;
 };
 

@@ -2,20 +2,41 @@ import { Resend } from "resend";
 import { env } from "../config/env";
 import { db } from "../db/index";
 import { notifications } from "../db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { paymentConfirmationTemplate } from "../templates/paymentConfirmation";
 import { PaystackWebhookInput } from "../validators/webhook.validator";
-import { getErrorMessage } from "../utils/errors";
 
 type Notification = typeof notifications.$inferSelect;
 
 const resend = new Resend(env.RESEND_API_KEY);
 
-export const sendPaymentNotification = async (
+const markSent = async (notificationId: string): Promise<void> => {
+  await db
+    .update(notifications)
+    .set({ status: "sent", sentAt: new Date() })
+    .where(eq(notifications.id, notificationId));
+};
+
+// Reuses the existing row so a retried job doesn't record a second notification.
+const findOrCreateNotification = async (
   body: PaystackWebhookInput,
   transactionId: string,
-): Promise<void> => {
-  const notifications_result: Notification[] = await db
+): Promise<Notification> => {
+  const [existing] = await db
+    .select()
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.paymentId, transactionId),
+        eq(notifications.type, "payment_confirmation"),
+      ),
+    )
+    .orderBy(notifications.createdAt)
+    .limit(1);
+
+  if (existing) return existing;
+
+  const created: Notification[] = await db
     .insert(notifications)
     .values({
       paymentId: transactionId,
@@ -25,10 +46,28 @@ export const sendPaymentNotification = async (
     })
     .returning();
 
-  const notification: Notification | undefined = notifications_result[0];
-
-  if (!notification) {
+  if (!created[0]) {
     throw new Error("Failed to create notification record");
+  }
+
+  return created[0];
+};
+
+/**
+ * Sends the confirmation email at most once per transaction. Returns false when
+ * it had already been sent. Throws when sending fails, so the job is retried.
+ */
+export const sendPaymentNotification = async (
+  body: PaystackWebhookInput,
+  transactionId: string,
+): Promise<boolean> => {
+  const notification = await findOrCreateNotification(body, transactionId);
+
+  if (notification.status === "sent") return false;
+
+  if (env.NODE_ENV === "loadtest") {
+    await markSent(notification.id);
+    return true;
   }
 
   const html = paymentConfirmationTemplate({
@@ -36,35 +75,34 @@ export const sendPaymentNotification = async (
     amount: body.data.amount / 100,
     currency: body.data.currency,
     reference: body.data.reference,
-    date: new Date().toLocaleDateString("en-NG", { timeZone: "Africa/Lagos" }),
+    // Fixed per notification: Resend rejects a reused idempotency key if the
+    // email content differs between attempts.
+    date: notification.createdAt.toLocaleDateString("en-NG", { timeZone: "Africa/Lagos" }),
   });
 
-  if (env.NODE_ENV === "loadtest") {
-    await db
-      .update(notifications)
-      .set({ status: "sent", sentAt: new Date() })
-      .where(eq(notifications.id, notification.id));
-    return;
-  }
-
   try {
-    await resend.emails.send({
-      from: "onboarding@resend.dev",
-      to: env.NODE_ENV === "production" ? body.data.customer.email : env.TEST_EMAIL!,
-      subject: "Payment Confirmed",
-      html,
-    });
+    // The SDK reports API failures through `error` rather than by throwing.
+    const { error } = await resend.emails.send(
+      {
+        from: "onboarding@resend.dev",
+        to: env.NODE_ENV === "production" ? body.data.customer.email : env.TEST_EMAIL!,
+        subject: "Payment Confirmed",
+        html,
+      },
+      { idempotencyKey: `payment-confirmation/${transactionId}` },
+    );
 
-    await db
-      .update(notifications)
-      .set({ status: "sent", sentAt: new Date() })
-      .where(eq(notifications.id, notification.id));
+    if (error) {
+      throw new Error(`Resend rejected the email: ${error.message}`);
+    }
   } catch (err) {
     await db
       .update(notifications)
       .set({ status: "failed" })
       .where(eq(notifications.id, notification.id));
-
-    console.error("Failed to send notification email:", getErrorMessage(err));
+    throw err;
   }
+
+  await markSent(notification.id);
+  return true;
 };

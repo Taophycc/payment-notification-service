@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { env } from "../config/env";
 import { registry, jobsProcessed, jobDuration, queueDepth } from "../metrics/index";
 import { WEBHOOK_QUEUE_NAME, getWebhookQueue } from "../queue/webhook.queue";
-import { createTransaction } from "../services/transaction.service";
+import { createTransaction, getTransactionByReference } from "../services/transaction.service";
 import { sendPaymentNotification } from "../services/notification.service";
 import type { PaystackWebhookInput } from "../validators/webhook.validator";
 import { getErrorMessage } from "../utils/errors";
@@ -25,16 +25,22 @@ export const processWebhookJob = async (job: Job<PaystackWebhookInput>): Promise
   const stopTimer = jobDuration.startTimer({ event: payload.event });
 
   try {
-    const transaction = await createTransaction(payload);
-    if (!transaction) {
+    const created = await createTransaction(payload);
+    // An existing row is either a duplicate webhook or a retry of a job that
+    // saved the transaction but failed to send the email.
+    const transaction = created ?? (await getTransactionByReference(payload.data.reference));
+
+    let emailSent = false;
+    if (payload.event === "charge.success" && transaction?.status === "success") {
+      emailSent = await sendPaymentNotification(payload, transaction.id);
+    }
+
+    if (!created && !emailSent) {
       console.log(`[worker] Duplicate reference ${payload.data.reference} — nothing to do`);
       jobsProcessed.inc({ event: payload.event, outcome: "duplicate" });
       return;
     }
 
-    if (payload.event === "charge.success") {
-      await sendPaymentNotification(payload, transaction.id);
-    }
     jobsProcessed.inc({ event: payload.event, outcome: "completed" });
     console.log(`[worker] Completed job ${job.id}`);
   } catch (err) {
